@@ -1,0 +1,8 @@
+.build/
+.keystore/
+assets/
+res/mipmap-mdpi/
+res/mipmap-hdpi/
+res/mipmap-xhdpi/
+res/mipmap-xxhdpi/
+res/mipmap-xxxhdpi/
