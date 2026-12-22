@@ -132,28 +132,28 @@ function resolveVersion() {
     const minor = match ? Number(match[2]) : 0;
     const patch = match ? Number(match[3]) : 0;
 
-    let commitsSinceTag = 0;
+    let totalCommits = 0;
     let shortSha = 'nogit';
     try {
         shortSha = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
-        const desc = execFileSync('git', ['describe', '--tags', '--long', '--match', 'v*'], {
-            cwd: ROOT,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim();
-        const m = desc.match(/-(\d+)-g[0-9a-f]+$/i);
-        if (m) commitsSinceTag = Number(m[1]);
+        totalCommits = Number(
+            execFileSync('git', ['rev-list', '--count', 'HEAD'], {
+                cwd: ROOT,
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'ignore'],
+            }).trim(),
+        ) || 0;
     } catch {
-        // Fallback when building outside a tagged git checkout.
+        // Fallback when building outside a git checkout.
     }
 
     const versionCode = Number(
-        process.env.VERSION_CODE || major * 10_000_000 + minor * 100_000 + patch * 1_000 + Math.min(commitsSinceTag, 999),
+        process.env.VERSION_CODE || major * 100_000_000 + minor * 1_000_000 + patch * 10_000 + Math.min(totalCommits, 9999),
     );
     const versionName =
-        process.env.VERSION_NAME || (commitsSinceTag > 0 ? `${baseVer}-r${commitsSinceTag}.${shortSha}` : baseVer);
+        process.env.VERSION_NAME || (totalCommits > 0 ? `${baseVer}-b${totalCommits}.${shortSha}` : baseVer);
 
-    return { baseVer, versionCode, versionName, shortSha, commitsSinceTag };
+    return { baseVer, versionCode, versionName, shortSha, totalCommits };
 }
 
 function generateIcons(stagedResDir) {

@@ -41,7 +41,7 @@ jobs:
           cache: npm
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
@@ -92,6 +92,11 @@ jobs:
 
           if gh release view apk-latest >/dev/null 2>&1; then
             gh release edit apk-latest --target "$GITHUB_SHA" --title "Oyama's HRT Tracker APK (Latest)" --notes "$NOTES"
+            for old_asset in $(gh release view apk-latest --json assets --jq '.assets[].name' | grep -E '^Oyama-HRT-Tracker-v' || true); do
+              if [ "$old_asset" != "$(basename "$APK_VER_FILE")" ] && [ "$old_asset" != "$(basename "$SHA_FILE")" ]; then
+                gh release delete-asset apk-latest "$old_asset" --yes || true
+              fi
+            done
           else
             gh release create apk-latest --target "$GITHUB_SHA" --title "Oyama's HRT Tracker APK (Latest)" --notes "$NOTES" --prerelease
           fi
