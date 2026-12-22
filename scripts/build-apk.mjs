@@ -511,6 +511,8 @@ function main() {
             'true',
             '--v3-signing-enabled',
             'true',
+            '--v4-signing-enabled',
+            'false',
             '--out',
             versionedApk,
             alignedApk,

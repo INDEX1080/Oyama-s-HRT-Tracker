@@ -10,16 +10,19 @@ on:
   push:
     branches:
       - main
-    paths:
-      - "src/**"
-      - "public/**"
-      - "index.html"
-      - "package.json"
-      - "android/**"
-      - "scripts/build-apk.mjs"
+    paths-ignore:
+      - "docs/**"
+      - "wiki/**"
+      - "tests/**"
+      - "e2e/**"
+      - "**/*.md"
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-apk:
@@ -49,12 +52,17 @@ jobs:
       - name: Build signed APK
         env:
           VITE_API_ORIGIN: ${{ inputs.api_origin || vars.VITE_API_ORIGIN || 'https://hrt.mahiro.uk' }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             mkdir -p android/.keystore
-            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/.keystore/release.p12
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/.keystore/release.p12
+            echo "SIGNING_MODE=persistent" >> "$GITHUB_ENV"
+          else
+            echo "SIGNING_MODE=ephemeral" >> "$GITHUB_ENV"
           fi
           node scripts/build-apk.mjs
 
@@ -64,4 +72,27 @@ jobs:
           name: oyama-hrt-tracker-apk
           path: |
             dist/apk/Oyama-HRT-Tracker-v*.apk
+            dist/apk/Oyama-HRT-Tracker-latest.apk
             dist/apk/Oyama-HRT-Tracker-v*.apk.sha256
+
+      - name: Publish rolling APK release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APK_VER_FILE="$(ls dist/apk/Oyama-HRT-Tracker-v*.apk | head -n 1)"
+          SHA_FILE="$(ls dist/apk/Oyama-HRT-Tracker-v*.apk.sha256 | head -n 1)"
+          SHA_LINE="$(cat "$SHA_FILE")"
+          COMMIT_SHA="$(git rev-parse --short=7 HEAD)"
+          NOTES="Rolling Android APK build from \`main\` (\`${COMMIT_SHA}\`).
+
+          - File: \`$(basename "$APK_VER_FILE")\`
+          - Signing mode: \`${SIGNING_MODE}\`
+          - SHA256: \`${SHA_LINE}\`"
+
+          if gh release view apk-latest >/dev/null 2>&1; then
+            gh release edit apk-latest --target "$GITHUB_SHA" --title "Oyama's HRT Tracker APK (Latest)" --notes "$NOTES"
+          else
+            gh release create apk-latest --target "$GITHUB_SHA" --title "Oyama's HRT Tracker APK (Latest)" --notes "$NOTES" --prerelease
+          fi
+          gh release upload apk-latest "$APK_VER_FILE" dist/apk/Oyama-HRT-Tracker-latest.apk "$SHA_FILE" --clobber
