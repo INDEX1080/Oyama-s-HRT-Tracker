@@ -17,6 +17,7 @@ import android.os.Environment;
 import android.os.Message;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -34,6 +35,8 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -53,6 +56,7 @@ import java.util.Map;
 
 public class MainActivity extends Activity {
 
+    private static final String TAG = "OyamaHRT";
     private static final String APP_HOST = "appassets.androidplatform.net";
     private static final String APP_ORIGIN = "https://" + APP_HOST;
     private static final String APP_URL = APP_ORIGIN + "/";
@@ -64,7 +68,7 @@ public class MainActivity extends Activity {
     private FrameLayout rootContainer;
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
-    private OnBackInvokedCallback backInvokedCallback;
+    private Object backInvokedCallback;
 
     private static final String BRIDGE_INJECT_JS =
             "(function(){"
@@ -154,13 +158,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        boolean isNight = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES;
-        applySystemBarColor(isNight ? Color.parseColor("#0F172A") : Color.WHITE);
-
-        setupWindowInsets(rootContainer);
-
-        webView = new WebView(this);
+        try {
+            webView = new WebView(this);
+        } catch (Throwable err) {
+            Log.e(TAG, "Failed to initialize WebView", err);
+            showStartupError("Unable to initialize Android System WebView.\n\n" + err);
+            return;
+        }
         webView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -182,9 +186,13 @@ public class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
-        CookieManager cookieManager = CookieManager.getInstance();
-        cookieManager.setAcceptCookie(true);
-        cookieManager.setAcceptThirdPartyCookies(webView, true);
+        try {
+            CookieManager cookieManager = CookieManager.getInstance();
+            cookieManager.setAcceptCookie(true);
+            cookieManager.setAcceptThirdPartyCookies(webView, true);
+        } catch (Throwable err) {
+            Log.w(TAG, "CookieManager setup failed", err);
+        }
 
         webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
         webView.setWebViewClient(new LocalAppWebViewClient());
@@ -194,25 +202,36 @@ public class MainActivity extends Activity {
         rootContainer.addView(webView);
         setContentView(rootContainer);
 
+        boolean isNight = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        applySystemBarColor(isNight ? Color.parseColor("#0F172A") : Color.WHITE);
+        setupWindowInsets(rootContainer);
         setupBackNavigation();
 
-        if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState);
-        } else {
+        if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
             webView.loadUrl(APP_URL);
         }
     }
 
+    private void showStartupError(String message) {
+        ScrollView scroll = new ScrollView(this);
+        TextView tv = new TextView(this);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        tv.setPadding(pad, pad, pad, pad);
+        tv.setTextColor(Color.parseColor("#111827"));
+        tv.setTextSize(15f);
+        tv.setText(message);
+        scroll.setBackgroundColor(Color.WHITE);
+        scroll.addView(tv);
+        setContentView(scroll);
+    }
+
     private void setupWindowInsets(View target) {
-        target.setOnApplyWindowInsetsListener((v, insets) -> {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets bars = insets.getInsets(
-                        WindowInsets.Type.systemBars()
-                                | WindowInsets.Type.displayCutout()
-                                | WindowInsets.Type.ime());
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-                return WindowInsets.CONSUMED;
-            } else {
+        try {
+            target.setOnApplyWindowInsetsListener((v, insets) -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    return Api30WindowHelper.applyInsets(v, insets);
+                }
                 @SuppressWarnings("deprecation")
                 int left = insets.getSystemWindowInsetLeft();
                 @SuppressWarnings("deprecation")
@@ -225,16 +244,85 @@ public class MainActivity extends Activity {
                 @SuppressWarnings("deprecation")
                 WindowInsets consumed = insets.consumeSystemWindowInsets();
                 return consumed;
-            }
-        });
-        target.requestApplyInsets();
+            });
+            target.requestApplyInsets();
+        } catch (Throwable err) {
+            Log.w(TAG, "setupWindowInsets failed", err);
+        }
     }
 
     private void setupBackNavigation() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            backInvokedCallback = this::handleBackAction;
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backInvokedCallback);
+            try {
+                backInvokedCallback = Api33BackHelper.register(this, this::handleBackAction);
+            } catch (Throwable err) {
+                Log.w(TAG, "setupBackNavigation failed", err);
+            }
+        }
+    }
+
+    private static final class Api30WindowHelper {
+        static WindowInsets applyInsets(View v, WindowInsets insets) {
+            Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout()
+                            | WindowInsets.Type.ime());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return WindowInsets.CONSUMED;
+        }
+
+        static void setLightSystemBars(Window window, boolean lightBackground) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(lightBackground ? mask : 0, mask);
+            }
+        }
+    }
+
+    private static final class Api29MediaHelper {
+        static String writeDownload(ContentResolver resolver, String subdir, String filename, String mimeType, byte[] bytes)
+                throws IOException {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, filename);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + subdir);
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+            Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) {
+                throw new IOException("Unable to create MediaStore download entry");
+            }
+            try (OutputStream out = resolver.openOutputStream(uri)) {
+                if (out == null) {
+                    throw new IOException("Unable to open output stream");
+                }
+                out.write(bytes);
+                out.flush();
+            } catch (IOException ex) {
+                resolver.delete(uri, null, null);
+                throw ex;
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(uri, done, null, null);
+            return "Downloads/" + subdir + "/" + filename;
+        }
+    }
+
+    private static final class Api33BackHelper {
+        static Object register(Activity activity, Runnable action) {
+            OnBackInvokedCallback callback = action::run;
+            activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            return callback;
+        }
+
+        static void unregister(Activity activity, Object token) {
+            if (token instanceof OnBackInvokedCallback) {
+                activity.getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((OnBackInvokedCallback) token);
+            }
         }
     }
 
@@ -283,7 +371,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallback != null) {
-            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);
+            Api33BackHelper.unregister(this, backInvokedCallback);
             backInvokedCallback = null;
         }
         if (filePathCallback != null) {
@@ -345,44 +433,45 @@ public class MainActivity extends Activity {
     }
 
     private void applySystemBarColor(int color) {
-        if (rootContainer != null) {
-            rootContainer.setBackgroundColor(color);
-        }
-        Window window = getWindow();
-        if (window == null) return;
-
-        double luminance = (0.299 * Color.red(color) + 0.587 * Color.green(color) + 0.114 * Color.blue(color)) / 255.0;
-        boolean lightBackground = luminance > 0.5;
-
-        if (Build.VERSION.SDK_INT < 35) {
-            @SuppressWarnings("deprecation")
-            int unused = color;
-            window.setStatusBarColor(unused);
-            window.setNavigationBarColor(unused);
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null) {
-                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                controller.setSystemBarsAppearance(lightBackground ? mask : 0, mask);
+        try {
+            if (rootContainer != null) {
+                rootContainer.setBackgroundColor(color);
             }
-        } else {
-            @SuppressWarnings("deprecation")
+            Window window = getWindow();
+            if (window == null) return;
+
+            double luminance = (0.299 * Color.red(color) + 0.587 * Color.green(color) + 0.114 * Color.blue(color)) / 255.0;
+            boolean lightBackground = luminance > 0.5;
+
+            if (Build.VERSION.SDK_INT < 35) {
+                @SuppressWarnings("deprecation")
+                int unused = color;
+                window.setStatusBarColor(unused);
+                window.setNavigationBarColor(unused);
+            }
+
+            // Ensure PhoneWindow.mDecor is installed before calling getInsetsController() (avoids NPE on API 30+).
             View decor = window.getDecorView();
-            @SuppressWarnings("deprecation")
-            int flags = decor.getSystemUiVisibility();
-            @SuppressWarnings("deprecation")
-            int lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            if (lightBackground) {
-                flags |= lightFlags;
+            if (decor == null) return;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Api30WindowHelper.setLightSystemBars(window, lightBackground);
             } else {
-                flags &= ~lightFlags;
+                @SuppressWarnings("deprecation")
+                int flags = decor.getSystemUiVisibility();
+                @SuppressWarnings("deprecation")
+                int lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                if (lightBackground) {
+                    flags |= lightFlags;
+                } else {
+                    flags &= ~lightFlags;
+                }
+                @SuppressWarnings("deprecation")
+                int finalFlags = flags;
+                decor.setSystemUiVisibility(finalFlags);
             }
-            @SuppressWarnings("deprecation")
-            int finalFlags = flags;
-            decor.setSystemUiVisibility(finalFlags);
+        } catch (Throwable err) {
+            Log.w(TAG, "applySystemBarColor failed", err);
         }
     }
 
@@ -425,7 +514,11 @@ public class MainActivity extends Activity {
         public void setThemeColor(String colorStr) {
             Integer parsed = parseCssColor(colorStr);
             if (parsed != null) {
-                runOnUiThread(() -> applySystemBarColor(parsed));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        applySystemBarColor(parsed);
+                    }
+                });
             }
         }
 
@@ -464,32 +557,7 @@ public class MainActivity extends Activity {
 
     private String writeDownloadFile(String filename, String mimeType, byte[] bytes) throws IOException {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ContentValues values = new ContentValues();
-            values.put(MediaStore.MediaColumns.DISPLAY_NAME, filename);
-            values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
-            values.put(MediaStore.MediaColumns.RELATIVE_PATH,
-                    Environment.DIRECTORY_DOWNLOADS + "/" + DOWNLOAD_SUBDIR);
-            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-
-            ContentResolver resolver = getContentResolver();
-            Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-            if (uri == null) {
-                throw new IOException("Unable to create MediaStore download entry");
-            }
-            try (OutputStream out = resolver.openOutputStream(uri)) {
-                if (out == null) {
-                    throw new IOException("Unable to open output stream");
-                }
-                out.write(bytes);
-                out.flush();
-            } catch (IOException ex) {
-                resolver.delete(uri, null, null);
-                throw ex;
-            }
-            ContentValues done = new ContentValues();
-            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            resolver.update(uri, done, null, null);
-            return "Downloads/" + DOWNLOAD_SUBDIR + "/" + filename;
+            return Api29MediaHelper.writeDownload(getContentResolver(), DOWNLOAD_SUBDIR, filename, mimeType, bytes);
         } else {
             File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
             if (dir == null) {
@@ -688,7 +756,8 @@ public class MainActivity extends Activity {
                     ? "public, max-age=31536000, immutable"
                     : "no-cache");
             return new WebResourceResponse(mime, encoding, 200, "OK", headers, stream);
-        } catch (IOException ignored) {
+        } catch (IOException ex) {
+            Log.w("OyamaWeb", "openAsset failed for " + assetPath + ": " + ex);
             return null;
         }
     }

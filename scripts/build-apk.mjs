@@ -21,7 +21,6 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deflateRawSync } from 'node:zlib';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -243,11 +242,14 @@ function crc32(buf) {
 }
 
 /**
- * Append an entry to an existing ZIP/APK without modifying or recompressing
- * existing entries (keeping resources.arsc ZIP_STORED for Android 11+).
+ * Normalize Windows backslashes in ZIP entry names (aapt2.exe on Windows emits
+ * `assets/web\index.html`, which Android AssetManager cannot open) and append
+ * an uncompressed (STORED) entry to an existing ZIP/APK without modifying or
+ * recompressing existing entries (keeping resources.arsc and classes.dex
+ * ZIP_STORED so zipalign 4-byte aligns them for direct ART mmap on Android 9+).
  */
-function appendDeflatedEntryToZip(zipPath, entryName, rawData) {
-    const zipBuf = readFileSync(zipPath);
+function appendStoredEntryToZip(zipPath, entryName, rawData) {
+    const zipBuf = Buffer.from(readFileSync(zipPath));
     let eocdOffset = -1;
     const minSearch = Math.max(0, zipBuf.length - 65557);
     for (let i = zipBuf.length - 22; i >= minSearch; i--) {
@@ -262,12 +264,32 @@ function appendDeflatedEntryToZip(zipPath, entryName, rawData) {
     const cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
     const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
     const commentLen = zipBuf.readUInt16LE(eocdOffset + 20);
+
+    // Replace '\' (0x5c) with '/' (0x2f) in every CD & Local File Header filename in place.
+    let pos = cdOffset;
+    const cdEnd = cdOffset + cdSize;
+    while (pos + 46 <= cdEnd && zipBuf.readUInt32LE(pos) === 0x02014b50) {
+        const nameLen = zipBuf.readUInt16LE(pos + 28);
+        const extraLen = zipBuf.readUInt16LE(pos + 30);
+        const entryCommentLen = zipBuf.readUInt16LE(pos + 32);
+        const localOff = zipBuf.readUInt32LE(pos + 42);
+        for (let k = 0; k < nameLen; k++) {
+            if (zipBuf[pos + 46 + k] === 0x5c) zipBuf[pos + 46 + k] = 0x2f;
+        }
+        if (localOff + 30 <= cdOffset && zipBuf.readUInt32LE(localOff) === 0x04034b50) {
+            const localNameLen = zipBuf.readUInt16LE(localOff + 26);
+            for (let k = 0; k < localNameLen; k++) {
+                if (zipBuf[localOff + 30 + k] === 0x5c) zipBuf[localOff + 30 + k] = 0x2f;
+            }
+        }
+        pos += 46 + nameLen + extraLen + entryCommentLen;
+    }
+
     const existingData = zipBuf.subarray(0, cdOffset);
     const existingCd = zipBuf.subarray(cdOffset, cdOffset + cdSize);
     const existingComment = zipBuf.subarray(eocdOffset + 22, eocdOffset + 22 + commentLen);
 
     const nameBytes = Buffer.from(entryName, 'utf8');
-    const compressed = deflateRawSync(rawData, { level: 9 });
     const checksum = crc32(rawData);
     const localHeaderOffset = existingData.length;
 
@@ -275,11 +297,11 @@ function appendDeflatedEntryToZip(zipPath, entryName, rawData) {
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4);
     localHeader.writeUInt16LE(0, 6);
-    localHeader.writeUInt16LE(8, 8); // DEFLATE
+    localHeader.writeUInt16LE(0, 8); // STORED (uncompressed for direct ART mmap)
     localHeader.writeUInt16LE(0, 10);
     localHeader.writeUInt16LE(0, 12);
     localHeader.writeUInt32LE(checksum, 14);
-    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(rawData.length, 18);
     localHeader.writeUInt32LE(rawData.length, 22);
     localHeader.writeUInt16LE(nameBytes.length, 26);
     localHeader.writeUInt16LE(0, 28);
@@ -290,11 +312,11 @@ function appendDeflatedEntryToZip(zipPath, entryName, rawData) {
     newCdEntry.writeUInt16LE(20, 4);
     newCdEntry.writeUInt16LE(20, 6);
     newCdEntry.writeUInt16LE(0, 8);
-    newCdEntry.writeUInt16LE(8, 10); // DEFLATE
+    newCdEntry.writeUInt16LE(0, 10); // STORED
     newCdEntry.writeUInt16LE(0, 12);
     newCdEntry.writeUInt16LE(0, 14);
     newCdEntry.writeUInt32LE(checksum, 16);
-    newCdEntry.writeUInt32LE(compressed.length, 20);
+    newCdEntry.writeUInt32LE(rawData.length, 20);
     newCdEntry.writeUInt32LE(rawData.length, 24);
     newCdEntry.writeUInt16LE(nameBytes.length, 28);
     newCdEntry.writeUInt16LE(0, 30);
@@ -305,7 +327,7 @@ function appendDeflatedEntryToZip(zipPath, entryName, rawData) {
     newCdEntry.writeUInt32LE(localHeaderOffset, 42);
     nameBytes.copy(newCdEntry, 46);
 
-    const newCdOffset = localHeaderOffset + localHeader.length + compressed.length;
+    const newCdOffset = localHeaderOffset + localHeader.length + rawData.length;
     const newCdSize = existingCd.length + newCdEntry.length;
     const newCount = totalEntries + 1;
 
@@ -319,7 +341,44 @@ function appendDeflatedEntryToZip(zipPath, entryName, rawData) {
     eocd.writeUInt32LE(newCdOffset, 16);
     eocd.writeUInt16LE(existingComment.length, 20);
 
-    writeFileSync(zipPath, Buffer.concat([existingData, localHeader, compressed, existingCd, newCdEntry, eocd, existingComment]));
+    writeFileSync(zipPath, Buffer.concat([existingData, localHeader, rawData, existingCd, newCdEntry, eocd, existingComment]));
+}
+
+function assertApkStructure(apkPath) {
+    const buf = readFileSync(apkPath);
+    let eocd = -1;
+    for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+        if (buf.readUInt32LE(i) === 0x06054b50) {
+            eocd = i;
+            break;
+        }
+    }
+    if (eocd < 0) throw new Error(`APK verification failed: missing EOCD in ${apkPath}`);
+    const cdSize = buf.readUInt32LE(eocd + 12);
+    const cdOffset = buf.readUInt32LE(eocd + 16);
+    const entries = new Map();
+    let pos = cdOffset;
+    while (pos + 46 <= cdOffset + cdSize && buf.readUInt32LE(pos) === 0x02014b50) {
+        const method = buf.readUInt16LE(pos + 10);
+        const nameLen = buf.readUInt16LE(pos + 28);
+        const extraLen = buf.readUInt16LE(pos + 30);
+        const commentLen = buf.readUInt16LE(pos + 32);
+        const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+        if (name.includes('\\')) {
+            throw new Error(`APK verification failed: Windows backslash entry "${name}"`);
+        }
+        entries.set(name, method);
+        pos += 46 + nameLen + extraLen + commentLen;
+    }
+    for (const requiredStored of ['resources.arsc', 'classes.dex']) {
+        if (!entries.has(requiredStored)) throw new Error(`APK verification failed: missing ${requiredStored}`);
+        if (entries.get(requiredStored) !== 0) {
+            throw new Error(`APK verification failed: ${requiredStored} must be STORED (got method ${entries.get(requiredStored)})`);
+        }
+    }
+    if (!entries.has('assets/web/index.html')) {
+        throw new Error('APK verification failed: missing assets/web/index.html');
+    }
 }
 
 function collectFiles(dir, ext) {
@@ -333,11 +392,35 @@ function collectFiles(dir, ext) {
     return out;
 }
 
+function pickPlatformDir(platformsDir, targetApi = 35) {
+    const entries = readdirSync(platformsDir, { withFileTypes: true })
+        .filter(e => e.isDirectory() && /^android-\d+$/.test(e.name))
+        .map(e => ({ name: e.name, api: Number(e.name.slice('android-'.length)) }));
+    if (!entries.length) return pickHighestVersionDir(platformsDir, 'android-');
+    const exact = entries.find(e => e.api === targetApi);
+    if (exact) return path.join(platformsDir, exact.name);
+    const stableAtOrBelow = entries.filter(e => e.api <= targetApi).sort((a, b) => b.api - a.api);
+    if (stableAtOrBelow.length) return path.join(platformsDir, stableAtOrBelow[0].name);
+    entries.sort((a, b) => a.api - b.api);
+    return path.join(platformsDir, entries[0].name);
+}
+
+function pickBuildToolsDir(buildToolsDir, maxMajor = 36) {
+    const stable = readdirSync(buildToolsDir, { withFileTypes: true })
+        .filter(e => e.isDirectory() && /^\d+\.\d+\.\d+$/.test(e.name))
+        .map(e => ({ name: e.name, parts: e.name.split('.').map(Number) }))
+        .sort((a, b) => (b.parts[0] - a.parts[0]) || (b.parts[1] - a.parts[1]) || (b.parts[2] - a.parts[2]));
+    const capped = stable.find(e => e.parts[0] <= maxMajor);
+    if (capped) return path.join(buildToolsDir, capped.name);
+    if (stable.length) return path.join(buildToolsDir, stable[0].name);
+    return pickHighestVersionDir(buildToolsDir);
+}
+
 function main() {
     const jdkHome = findJdkHome();
     const sdkHome = findAndroidSdk();
-    const platformDir = pickHighestVersionDir(path.join(sdkHome, 'platforms'), 'android-');
-    const buildToolsDir = pickHighestVersionDir(path.join(sdkHome, 'build-tools'));
+    const platformDir = pickPlatformDir(path.join(sdkHome, 'platforms'), 35);
+    const buildToolsDir = pickBuildToolsDir(path.join(sdkHome, 'build-tools'), 36);
 
     const androidJar = path.join(platformDir, 'android.jar');
     const javaBin = path.join(jdkHome, 'bin', IS_WIN ? 'java.exe' : 'java');
@@ -445,7 +528,7 @@ function main() {
 
     console.log('==> [5/6] Packaging and 4-byte aligning APK...');
     const dexBytes = readFileSync(path.join(dexDir, 'classes.dex'));
-    appendDeflatedEntryToZip(unsignedApk, 'classes.dex', dexBytes);
+    appendStoredEntryToZip(unsignedApk, 'classes.dex', dexBytes);
 
     const alignedApk = path.join(BUILD_DIR, 'aligned.apk');
     run(zipalignBin, ['-f', '-p', '4', unsignedApk, alignedApk], { env: toolEnv });
@@ -521,6 +604,7 @@ function main() {
     );
 
     run(javaBin, ['-jar', apksignerJar, 'verify', '--verbose', versionedApk], { env: toolEnv });
+    assertApkStructure(versionedApk);
     copyFileSync(versionedApk, latestApk);
 
     const sha256 = createHash('sha256').update(readFileSync(versionedApk)).digest('hex');
